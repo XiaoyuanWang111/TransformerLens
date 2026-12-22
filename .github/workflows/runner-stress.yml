@@ -1,0 +1,69 @@
+# Fork only: does a runner go silent when two processes ask for as much memory as the test suite does?
+#   plain   as the test suite runs today
+#   scope   the processes live in a control group limited to 13 GB, so they swap before the rest of the machine has to
+name: Runner stress
+on:
+  push:
+    branches: [ci-coverage-memory]
+permissions:
+  contents: read
+  checks: write
+jobs:
+  stress:
+    name: Stress ${{ matrix.variant }} ${{ matrix.copy }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [plain, scope]
+        copy: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add swap space
+        run: |
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo swapoff /mnt/swapfile 2>/dev/null || true
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h && systemd-cgls --no-pager | head -60; cat /proc/self/cgroup
+      - name: Black box
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          mkdir -p memprobe
+          sudo --preserve-env=TOKEN,REPO,SHA setsid nohup /usr/bin/python3 .ci/blackbox.py \
+            "${{ matrix.variant }} ${{ matrix.copy }}" "$PWD/memprobe" 30 > memprobe/blackbox.err 2>&1 < /dev/null &
+          sleep 3; cat memprobe/blackbox.*
+      - name: Stress
+        run: |
+          gcc -O2 -o hog .ci/hog.c
+          tail -n0 -F memprobe/blackbox.log &
+          trap "kill $!" EXIT
+          run() {
+            case ${{ matrix.variant }} in
+              plain) "$@" ;;
+              scope) sudo systemd-run --scope --quiet --unit=hogs-$4 --slice=hogs --uid="$(id -u)" "$@" ;;
+            esac
+          }
+          if [ ${{ matrix.variant }} = scope ]; then
+            sudo systemctl set-property --runtime hogs.slice MemoryMax=13G
+          fi
+          run ./hog 7000 5200 1500 $((${{ matrix.copy }} * 2)) &
+          a=$!
+          run ./hog 7000 3500 1500 $((${{ matrix.copy }} * 2 + 1)) &
+          wait $a $!
+      - name: Upload the measurements
+        if: always()
+        run: touch memprobe/finished
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: stress-${{ matrix.variant }}-${{ matrix.copy }}
+          path: memprobe

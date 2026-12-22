@@ -160,7 +160,7 @@ def report():
     run, failures, last = None, 0, time.time()
     while True:
         urgent.wait(timeout=max(1, (10 if failures else INTERVAL) - (time.time() - last)))
-        time.sleep(max(0, 10 - (time.time() - last)))
+        time.sleep(max(0, min(INTERVAL, 20) - (time.time() - last)))
         urgent.clear()
         last = time.time()
         finished = os.path.exists(f"{OUT}/finished")

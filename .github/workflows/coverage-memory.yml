@@ -3,9 +3,7 @@
 #   mmap  tensors of 1 MB and more get their own mapping, which goes back to the system when they are freed
 # .ci/blackbox.py reports each machine to a check run on this commit, so that a lost runner leaves a trace.
 name: Coverage memory
-on:
-  push:
-    branches: [ci-coverage-memory]
+on: workflow_dispatch  # push runs runner-stress.yml for now
 permissions:
   contents: read
   checks: write
