@@ -1,6 +1,5 @@
-# Fork only: does a runner stop when two processes ask for as much memory as the test suite does?
-# The AWS image starts with 3 GB of zram swap; the Azure one has a swap file instead. Every job gets the zram swap,
-# made here if the image has none, so that both kinds of machine are the same.
+# Fork only: does an AWS runner stop when two processes ask for as much memory as the test suite does?
+# All 13 lost upstream jobs ran on AWS machines, whose image starts with 3 GB of zram swap. Azure machines leave at once.
 #   today   "Add swap space" as checks.yml has it, which leaves the zram swap on
 #   fixed   the same with "swapoff -a" first
 name: Runner stress
@@ -19,19 +18,13 @@ jobs:
       fail-fast: false
       matrix:
         variant: [today, fixed]
-        copy: [1, 2, 3, 4]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@v4
-      - name: Zram swap as on the AWS image
-        run: |
-          swapon --show; zramctl
-          if ! swapon --show=NAME --noheadings | grep -q zram; then
-            sudo modprobe zram || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe zram; }
-            echo 3G | sudo tee /sys/block/zram0/disksize
-            sudo mkswap /dev/zram0 && sudo swapon /dev/zram0
-          fi
-          swapon --show; zramctl
+      - name: Which cloud
+        run: case $(uname -r) in *aws) swapon --show; echo AWS=1 >> "$GITHUB_ENV" ;; esac
       - name: Add swap space
+        if: env.AWS
         run: |
           if [ ${{ matrix.variant }} = fixed ]; then sudo swapoff -a; fi
           sudo swapoff /swapfile 2>/dev/null || true
@@ -44,6 +37,7 @@ jobs:
           sudo swapon /mnt/swapfile
           free -h && swapon --show
       - name: Black box
+        if: env.AWS
         env:
           TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -54,6 +48,7 @@ jobs:
             "${{ matrix.variant }} ${{ matrix.copy }}" "$PWD/memprobe" 20 > memprobe/blackbox.err 2>&1 < /dev/null &
           sleep 3; cat memprobe/blackbox.*
       - name: Stress
+        if: env.AWS
         run: |
           gcc -O2 -o hog .ci/hog.c
           ./hog 7000 5200 600 $((${{ matrix.copy }} * 2)) &
@@ -61,10 +56,10 @@ jobs:
           ./hog 7000 3500 600 $((${{ matrix.copy }} * 2 + 1)) &
           wait $a $!
       - name: Close the black box
-        if: always()
+        if: always() && env.AWS
         run: touch memprobe/finished
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: always() && env.AWS
         with:
           name: stress-${{ matrix.variant }}-${{ matrix.copy }}
           path: memprobe

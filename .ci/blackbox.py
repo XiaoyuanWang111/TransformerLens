@@ -74,8 +74,45 @@ def processes():
     return " ".join(f"{r}/{s}{c}" for r, s, c in rest[:2]), " ".join(sorted(agent))
 
 
+def flying():
+    """Requests in flight per disk that has any."""
+    rows = (line.split() for line in open("/proc/diskstats"))
+    return ",".join(f"{r[2]}={r[11]}" for r in rows if r[11] != "0") or "-"
+
+
+def dissect(delta):
+    """The kernel makes no progress: say what it is doing. Reads /proc only, since nothing new can start now."""
+    note("D", "vmstat in this second: " + " ".join(f"{k}={v}" for k, v in delta.items() if v))
+    zone = ""
+    for line in open("/proc/zoneinfo"):
+        parts = line.split()
+        if line.startswith("Node"):
+            zone = parts[-1]
+        elif parts[0] in ("pages", "min", "low", "high", "nr_free_cma") or re.match(r"nr_(zone_)?(in)?active|nr_writeback|nr_isolated|nr_zspages", parts[0]):
+            note("D", f"zone {zone} {' '.join(parts)}")
+    for path in ("/proc/buddyinfo", "/proc/swaps", "/proc/diskstats"):
+        for line in open(path):
+            if " loop" not in line:
+                note("D", " ".join(line.split()))
+    stacks = collections.Counter()
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            for task in os.listdir(f"/proc/{pid}/task"):
+                state = open(f"/proc/{pid}/task/{task}/stat").read()
+                name, state = re.search(r"\((.*)\) (\S)", state).groups()
+                if state == "D" or name.startswith(("kswapd", "kcompactd", "hog")):
+                    stack = open(f"/proc/{pid}/task/{task}/stack").read()
+                    frames = " < ".join(l.split()[-1].split("+")[0] for l in stack.splitlines()[:28])
+                    stacks[f"{re.sub(r'[0-9:/]+.*', '', name)} {state} {frames}"] += 1
+        except (OSError, AttributeError):
+            continue
+    for stack, count in stacks.most_common(40):
+        note("D", f"{count}x {stack}"[:900])
+
+
 def sample():
     before, net_before, available = numbers("/proc/vmstat"), None, collections.deque(maxlen=4)
+    stuck = 0
     while True:
         began = time.time()
         try:
@@ -95,8 +132,13 @@ def sample():
                 f"wb {mem['Writeback'] >> 10} in {delta('pswpin') >> 8} out {delta('pswpout') >> 8} "
                 f"maj {delta('pgmajfault')} stall {stalls} oom {delta('oom_kill')} "
                 f"psi {full_stall('memory')}/{full_stall('io')} rx {0 if net_before is None else (net - net_before) >> 10} "
-                f"zram {zram} | {top} | {agent}",
+                f"zram {zram} fly {flying()} scan {(delta('pgscan_direct') + delta('pgscan_kswapd')) >> 8} "
+                f"steal {(delta('pgsteal_direct') + delta('pgsteal_kswapd')) >> 8} | {top} | {agent}",
             )
+            stuck = stuck + 1 if stalls > 100 and not delta("pswpout") + delta("pswpin") else 0
+            if stuck in (5, 6, 60):
+                dissect({key: delta(key) for key in now})
+                urgent.set()
             available.append(mem["MemAvailable"] >> 10)
             if available[0] - available[-1] > 1500 or delta("oom_kill"):
                 urgent.set()
@@ -192,7 +234,10 @@ if ctypes.CDLL("libc.so.6").mlockall(3):
     note("X", "mlockall failed")
 note("N", os.uname().release)
 shell("ip -br link; systemctl is-active systemd-oomd; swapon --show; sysctl vm.swappiness vm.min_free_kbytes")
-shell("cat /sys/class/dmi/id/sys_vendor; zramctl; grep -H . /sys/block/zram0/{comp_algorithm,mem_limit}")
+shell("cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name; zramctl; cat /proc/cmdline")
+shell("grep -sH . /sys/block/zram0/comp_algorithm /sys/block/zram0/mm_stat /sys/kernel/mm/lru_gen/* /sys/module/zswap/parameters/*")
+shell("grep -sH . /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/hugepages-*/enabled")
+shell("lsblk -o NAME,TYPE,SIZE,MODEL,SCHED,MOUNTPOINTS; findmnt -no SOURCE,FSTYPE,OPTIONS -T /mnt/swapfile")
 for job in (sample, kernel, journal):
     threading.Thread(target=job, daemon=True).start()
 report()
