@@ -1,0 +1,66 @@
+# Fork only: the "Full Code Coverage Test" job of checks.yml, with a memory probe, three times.
+name: Coverage memory
+on:
+  push:
+    branches: [ci-coverage-memory]
+permissions:
+  contents: read
+jobs:
+  coverage-memory:
+    name: Coverage with memory probe (${{ matrix.copy }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add swap space
+        run: |
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo swapoff /mnt/swapfile 2>/dev/null || true
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          nproc && lscpu | grep -i 'model name\|core\|thread' && free -h && df -h / /mnt
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: true
+      - name: Install dependencies
+        run: |
+          uv lock --check
+          uv sync --extra inspect
+      - name: Test Suite with Coverage Report
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          XDIST_ARGS: "-n auto --dist loadscope -p memprobe --durations=40"
+          PYTHONPATH: ${{ github.workspace }}/.ci
+          MEMPROBE_DIR: ${{ github.workspace }}/memprobe
+        run: |
+          mkdir -p memprobe
+          (while sleep 20; do
+             echo "MEM $(date -u +%T) $(free -m | awk '/^Mem/ {m=$7} /^Swap/ {print "available", m, "swap used", $3}')" \
+               "$(ps -eo rss,args --sort=-rss | awk 'NR>1 && NR<5 {printf "%d ", $1/1024}')" \
+               "$(awk '/^full/ {print $2, $3}' /proc/pressure/memory 2>/dev/null)" | tee -a memprobe/system.log
+           done) &
+          trap "kill $!" EXIT
+          make coverage-report-test
+      - name: Memory post-mortem
+        if: always()
+        run: |
+          sudo dmesg | tail -n 40 || true
+          free -h || true
+      - name: Upload the measurements
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: memprobe-${{ matrix.copy }}
+          path: memprobe
