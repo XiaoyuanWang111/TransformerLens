@@ -84,13 +84,18 @@ def sample():
             stalls = sum(delta(key) for key in now if key.startswith("allocstall"))
             net = sum(int(l.split()[1]) for l in open("/proc/net/dev") if re.match(r"\s*(eth|en)", l))
             top, agent = processes()
+            try:  # MB stored, MB of memory it takes
+                stat = open("/sys/block/zram0/mm_stat").read().split()
+                zram = f"{int(stat[0]) >> 20}/{int(stat[2]) >> 20}"
+            except OSError:
+                zram = "-"
             note(
                 "S",
                 f"free {mem['MemFree'] >> 10} avail {mem['MemAvailable'] >> 10} swapfree {mem['SwapFree'] >> 10} "
                 f"wb {mem['Writeback'] >> 10} in {delta('pswpin') >> 8} out {delta('pswpout') >> 8} "
                 f"maj {delta('pgmajfault')} stall {stalls} oom {delta('oom_kill')} "
                 f"psi {full_stall('memory')}/{full_stall('io')} rx {0 if net_before is None else (net - net_before) >> 10} "
-                f"| {top} | {agent}",
+                f"zram {zram} | {top} | {agent}",
             )
             available.append(mem["MemAvailable"] >> 10)
             if available[0] - available[-1] > 1500 or delta("oom_kill"):
@@ -187,6 +192,7 @@ if ctypes.CDLL("libc.so.6").mlockall(3):
     note("X", "mlockall failed")
 note("N", os.uname().release)
 shell("ip -br link; systemctl is-active systemd-oomd; swapon --show; sysctl vm.swappiness vm.min_free_kbytes")
+shell("cat /sys/class/dmi/id/sys_vendor; zramctl; grep -H . /sys/block/zram0/{comp_algorithm,mem_limit}")
 for job in (sample, kernel, journal):
     threading.Thread(target=job, daemon=True).start()
 report()

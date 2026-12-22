@@ -1,6 +1,8 @@
-# Fork only: does a runner go silent when two processes ask for as much memory as the test suite does?
-#   plain   as the test suite runs today
-#   scope   the processes live in a control group limited to 13 GB, so they swap before the rest of the machine has to
+# Fork only: does a runner stop when two processes ask for as much memory as the test suite does?
+# The AWS image starts with 3 GB of zram swap; the Azure one has a swap file instead. Every job gets the zram swap,
+# made here if the image has none, so that both kinds of machine are the same.
+#   today   "Add swap space" as checks.yml has it, which leaves the zram swap on
+#   fixed   the same with "swapoff -a" first
 name: Runner stress
 on:
   push:
@@ -12,16 +14,26 @@ jobs:
   stress:
     name: Stress ${{ matrix.variant }} ${{ matrix.copy }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        variant: [plain, scope]
+        variant: [today, fixed]
         copy: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
+      - name: Zram swap as on the AWS image
+        run: |
+          swapon --show; zramctl
+          if ! swapon --show=NAME --noheadings | grep -q zram; then
+            sudo modprobe zram || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe zram; }
+            echo 3G | sudo tee /sys/block/zram0/disksize
+            sudo mkswap /dev/zram0 && sudo swapon /dev/zram0
+          fi
+          swapon --show; zramctl
       - name: Add swap space
         run: |
+          if [ ${{ matrix.variant }} = fixed ]; then sudo swapoff -a; fi
           sudo swapoff /swapfile 2>/dev/null || true
           sudo rm -f /swapfile
           sudo swapoff /mnt/swapfile 2>/dev/null || true
@@ -30,7 +42,7 @@ jobs:
           sudo chmod 600 /mnt/swapfile
           sudo mkswap /mnt/swapfile
           sudo swapon /mnt/swapfile
-          free -h && systemd-cgls --no-pager | head -60; cat /proc/self/cgroup
+          free -h && swapon --show
       - name: Black box
         env:
           TOKEN: ${{ github.token }}
@@ -39,27 +51,16 @@ jobs:
         run: |
           mkdir -p memprobe
           sudo --preserve-env=TOKEN,REPO,SHA setsid nohup /usr/bin/python3 .ci/blackbox.py \
-            "${{ matrix.variant }} ${{ matrix.copy }}" "$PWD/memprobe" 30 > memprobe/blackbox.err 2>&1 < /dev/null &
+            "${{ matrix.variant }} ${{ matrix.copy }}" "$PWD/memprobe" 20 > memprobe/blackbox.err 2>&1 < /dev/null &
           sleep 3; cat memprobe/blackbox.*
       - name: Stress
         run: |
           gcc -O2 -o hog .ci/hog.c
-          tail -n0 -F memprobe/blackbox.log &
-          trap "kill $!" EXIT
-          run() {
-            case ${{ matrix.variant }} in
-              plain) "$@" ;;
-              scope) sudo systemd-run --scope --quiet --unit=hogs-$4 --slice=hogs --uid="$(id -u)" "$@" ;;
-            esac
-          }
-          if [ ${{ matrix.variant }} = scope ]; then
-            sudo systemctl set-property --runtime hogs.slice MemoryMax=13G
-          fi
-          run ./hog 7000 5200 1500 $((${{ matrix.copy }} * 2)) &
+          ./hog 7000 5200 600 $((${{ matrix.copy }} * 2)) &
           a=$!
-          run ./hog 7000 3500 1500 $((${{ matrix.copy }} * 2 + 1)) &
+          ./hog 7000 3500 600 $((${{ matrix.copy }} * 2 + 1)) &
           wait $a $!
-      - name: Upload the measurements
+      - name: Close the black box
         if: always()
         run: touch memprobe/finished
       - uses: actions/upload-artifact@v7
