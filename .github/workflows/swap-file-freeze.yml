@@ -1,0 +1,60 @@
+# Two processes use 1.4 times the machine's memory while a 16 GB swap file is on.
+# "fallocate" only reserves the blocks of the swap file; "dd" writes each of them once.
+name: Swap file freeze
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/swap-file-freeze.yml]
+permissions: {}
+jobs:
+  swap:
+    name: ${{ matrix.image }} ${{ matrix.swapfile }} ${{ matrix.copy }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 60 # a frozen runner is reported lost after about 45
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu-26.04, ubuntu-24.04, ubuntu-22.04]
+        swapfile: [fallocate, dd]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    steps:
+      - name: Machine
+        run: |
+          case $(uname -r) in *-aws) echo CLOUD=AWS ;; *) echo CLOUD=Azure ;; esac >> "$GITHUB_ENV"
+          (uname -r; findmnt -T /mnt; swapon --show; lsblk; sudo dmsetup table) 2>&1 | tee machine.txt
+      # Uploaded before the load, so that the run also shows where the jobs ran that lose their runner.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.CLOUD }} ${{ matrix.image }} ${{ matrix.swapfile }} ${{ matrix.copy }}
+          path: machine.txt
+      - name: Swap file
+        run: |
+          case ${{ matrix.swapfile }} in
+            fallocate) sudo fallocate -l 16G /mnt/swap.img ;;
+            dd) sudo dd if=/dev/zero of=/mnt/swap.img bs=1M count=16384 oflag=direct ;;
+          esac
+          sudo chmod 600 /mnt/swap.img
+          sudo mkswap /mnt/swap.img
+          sudo swapon /mnt/swap.img
+          swapon --show
+      - name: Four minutes of memory load
+        run: |
+          cat > load.py <<'PY'
+          import os, time
+          end = time.time() + 240
+          size = 0.7 * os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+          blocks = []
+          while len(blocks) << 20 < size:
+              blocks.append(bytearray(os.urandom(1 << 20)))
+          while time.time() < end:
+              for block in blocks:
+                  for page in range(0, 1 << 20, 4096):
+                      block[page] ^= 1
+                  if time.time() > end:
+                      break
+          PY
+          vmstat -t 5 & vmstat=$!
+          python3 load.py & first=$!
+          python3 load.py & second=$!
+          wait $first; wait $second; kill $vmstat
+          echo "The machine is still here."
