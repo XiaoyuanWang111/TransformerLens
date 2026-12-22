@@ -1,4 +1,7 @@
-# Fork only: the "Full Code Coverage Test" job of checks.yml, with a memory probe, three times.
+# Fork only: the "Full Code Coverage Test" job of checks.yml with a memory probe, twice for each variant:
+#   base  as upstream
+#   mmap  tensors of 1 MB and more get their own mapping, which goes back to the system when they are freed
+#   trim  glibc gives its free memory back whenever the suite collects garbage
 name: Coverage memory
 on:
   push:
@@ -7,13 +10,14 @@ permissions:
   contents: read
 jobs:
   coverage-memory:
-    name: Coverage with memory probe (${{ matrix.copy }})
+    name: Coverage memory ${{ matrix.variant }} ${{ matrix.copy }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        copy: [1, 2, 3]
+        variant: [base, mmap, trim]
+        copy: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - name: Add swap space
@@ -46,6 +50,10 @@ jobs:
           MEMPROBE_DIR: ${{ github.workspace }}/memprobe
         run: |
           mkdir -p memprobe
+          case ${{ matrix.variant }} in
+            mmap) export MALLOC_MMAP_THRESHOLD_=1048576 ;;
+            trim) git apply .ci/trim.patch ;;
+          esac
           (while sleep 20; do
              echo "MEM $(date -u +%T) $(free -m | awk '/^Mem/ {m=$7} /^Swap/ {print "available", m, "swap used", $3}')" \
                "$(ps -eo rss,args --sort=-rss | awk 'NR>1 && NR<5 {printf "%d ", $1/1024}')" \
@@ -53,6 +61,9 @@ jobs:
            done) &
           trap "kill $!" EXIT
           make coverage-report-test
+      - name: Summary
+        if: always()
+        run: python3 .ci/summary.py memprobe >> "$GITHUB_STEP_SUMMARY"
       - name: Memory post-mortem
         if: always()
         run: |
@@ -62,5 +73,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: memprobe-${{ matrix.copy }}
+          name: memprobe-${{ matrix.variant }}-${{ matrix.copy }}
           path: memprobe
