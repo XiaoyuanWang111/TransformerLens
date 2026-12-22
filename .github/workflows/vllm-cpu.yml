@@ -7,6 +7,9 @@
 name: vLLM CPU
 
 on:
+  push:
+    branches:
+      - ci-review-1221
   pull_request:
     branches:
       - main
@@ -88,8 +91,27 @@ jobs:
       - name: vLLM parity report
         run: uv run --no-sync python scripts/vllm_parity_report.py
         env:
-          TL_PARITY_MODELS: HuggingFaceTB/SmolLM2-135M,Qwen/Qwen2.5-0.5B
+          TL_PARITY_MODELS: HuggingFaceTB/SmolLM2-135M,Qwen/Qwen2.5-0.5B,openai-community/gpt2,EleutherAI/pythia-70m
           TL_PARITY_ALL_LAYERS: "1"
+          TL_PARITY_STRICT: "1"
+      - name: The report notices edits that act after the norm's weight and bias (seeded defect)
+        run: |
+          python - <<'PY'
+          import pathlib
+          path = pathlib.Path("transformer_lens/model_bridge/sources/vllm/driver.py")
+          text = path.read_text()
+          line = "if self._LN_FINAL not in specs or not self._probe_ln_final():"
+          assert text.count(line) == 1
+          path.write_text(text.replace(line, "if True:"))
+          PY
+          set -o pipefail
+          status=0
+          uv run --no-sync python scripts/vllm_parity_report.py | tee "$RUNNER_TEMP/defect.txt" || status=$?
+          git checkout -- transformer_lens
+          test "$status" -ne 0
+          test "$(grep -c '^\[FAIL\].*logits after ln_final' "$RUNNER_TEMP/defect.txt")" -eq 2
+        env:
+          TL_PARITY_MODELS: HuggingFaceTB/SmolLM2-135M,openai-community/gpt2
           TL_PARITY_STRICT: "1"
       - name: TP=2 / PP=2 acceptance suites
         # One file per pytest process, as each file's docstring asks.

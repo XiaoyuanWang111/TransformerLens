@@ -1,0 +1,258 @@
+# Runs the #2125 (BEiT adapter) review checks, and the full test suites, on this fork: dev with
+# the review changes of #2125, #2130, #2131, #2148 and #2149 merged. This file and ci_scripts/
+# are not part of any pull request. The environment setup is copied from checks.yml.
+name: Review checks
+
+on:
+  push:
+    branches:
+      - ci-review-1221
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# As in checks.yml: retry HF 429s in non-pytest invocations (pytest enables it via
+# tests/conftest.py), and let conftest hard-exit with the real status once tests finish.
+env:
+  TRANSFORMERLENS_HF_RETRY: "1"
+  TL_FORCE_EXIT_AFTER_TESTS: "1"
+
+jobs:
+  lint:
+    name: Format, type and docstring checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Drop ci_scripts/ (not part of the pull request)
+        run: rm -rf ci_scripts
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: true
+      - name: Install dependencies
+        id: deps
+        run: |
+          uv lock --check
+          uv sync
+      - name: Check format
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: make check-format
+      - name: Type check
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: uv run mypy .
+      - name: Docstring test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: make docstring-test
+
+  tests:
+    name: Unit and integration tests (not slow)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add swap space
+        # As in checks.yml's coverage-test job.
+        run: |
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo swapoff /mnt/swapfile 2>/dev/null || true
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h && df -h / /mnt
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: true
+      - name: Cache Models used with Tests
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface/hub/models--gpt2
+            ~/.cache/huggingface/hub/models--gpt2-xl
+            ~/.cache/huggingface/hub/models--distilgpt2
+            ~/.cache/huggingface/hub/models--EleutherAI--pythia-70m
+            ~/.cache/huggingface/hub/models--EleutherAI--gpt-neo-125M
+            ~/.cache/huggingface/hub/models--google--gemma-2-2b-it
+            ~/.cache/huggingface/hub/models--bigscience--bloom-560m
+            ~/.cache/huggingface/hub/models--Qwen--Qwen2-0.5B
+            ~/.cache/huggingface/hub/models--bert-base-cased
+            ~/.cache/huggingface/hub/models--NeelNanda--Attn_Only*
+            ~/.cache/huggingface/hub/models--roneneldan--TinyStories-1M*
+            ~/.cache/huggingface/hub/models--NeelNanda--SoLU*
+            ~/.cache/huggingface/hub/models--NeelNanda--Attn-Only-2L512W-Shortformer-6B-big-lr
+            ~/.cache/huggingface/hub/models--ArthurConmy--redwood_attn_2l
+            ~/.cache/huggingface/hub/models--stas--tiny-random-llama-2
+            ~/.cache/huggingface/hub/models--microsoft--DialoGPT-medium
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-gpt2
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-Olmo2ForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-MptForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-Gemma2ForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-Gemma3ForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-GraniteForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-OlmoForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-OlmoeForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-DeepseekV3ForCausalLM
+            ~/.cache/huggingface/hub/models--katuni4ka--tiny-random-deepseek-v3
+            ~/.cache/huggingface/hub/models--trl-internal-testing--tiny-MistralForCausalLM-0.2
+            ~/.cache/huggingface/hub/models--trl-internal-testing--tiny-BloomForCausalLM
+            ~/.cache/huggingface/hub/models--trl-internal-testing--tiny-Qwen2ForCausalLM-2.5
+          key: ${{ runner.os }}-huggingface-models-v6
+          restore-keys: |
+            ${{ runner.os }}-huggingface-models-v5
+            ${{ runner.os }}-huggingface-models-v4
+            ${{ runner.os }}-huggingface-models-v2
+            ${{ runner.os }}-huggingface-models-v1
+            ${{ runner.os }}-huggingface-models
+      - name: Install dependencies
+        run: |
+          uv lock --check
+          uv sync --extra inspect
+      - name: Unit and integration tests
+        # make coverage-report-test's command, without tests/acceptance (its own job here).
+        run: >
+          uv run pytest
+          -o "addopts=--jaxtyping-packages=transformer_lens,beartype.beartype
+          -W ignore::beartype.roar.BeartypeDecorHintPep585DeprecationWarning"
+          --cov=transformer_lens/ --cov-report=html --cov-branch
+          -n auto --dist loadscope -m "not slow" tests/integration tests/unit
+          --reruns 2 --reruns-delay 5
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+      - name: Memory post-mortem
+        if: failure()
+        run: |
+          sudo dmesg | tail -n 80 || true
+          free -h || true
+          swapon --show || true
+          df -h / /mnt || true
+
+  acceptance:
+    name: Acceptance tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: true
+      - name: Cache Models used with Tests
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface/hub/models--gpt2
+            ~/.cache/huggingface/hub/models--gpt2-xl
+            ~/.cache/huggingface/hub/models--distilgpt2
+            ~/.cache/huggingface/hub/models--EleutherAI--pythia-70m
+            ~/.cache/huggingface/hub/models--EleutherAI--gpt-neo-125M
+            ~/.cache/huggingface/hub/models--google--gemma-2-2b-it
+            ~/.cache/huggingface/hub/models--bigscience--bloom-560m
+            ~/.cache/huggingface/hub/models--Qwen--Qwen2-0.5B
+            ~/.cache/huggingface/hub/models--bert-base-cased
+            ~/.cache/huggingface/hub/models--NeelNanda--Attn_Only*
+            ~/.cache/huggingface/hub/models--roneneldan--TinyStories-1M*
+            ~/.cache/huggingface/hub/models--NeelNanda--SoLU*
+            ~/.cache/huggingface/hub/models--ArthurConmy--redwood_attn_2l
+            ~/.cache/huggingface/hub/models--stas--tiny-random-llama-2
+            ~/.cache/huggingface/hub/models--microsoft--DialoGPT-medium
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-gpt2
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-Olmo2ForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-MptForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-Gemma2ForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-Gemma3ForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-GraniteForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-OlmoForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-OlmoeForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-DeepseekV3ForCausalLM
+            ~/.cache/huggingface/hub/models--katuni4ka--tiny-random-deepseek-v3
+            ~/.cache/huggingface/hub/models--trl-internal-testing--tiny-MistralForCausalLM-0.2
+            ~/.cache/huggingface/hub/models--trl-internal-testing--tiny-BloomForCausalLM
+            ~/.cache/huggingface/hub/models--trl-internal-testing--tiny-Qwen2ForCausalLM-2.5
+          key: ${{ runner.os }}-huggingface-models-v6
+          restore-keys: |
+            ${{ runner.os }}-huggingface-models-v5
+            ${{ runner.os }}-huggingface-models-v4
+            ${{ runner.os }}-huggingface-models-v2
+            ${{ runner.os }}-huggingface-models-v1
+            ${{ runner.os }}-huggingface-models
+      - name: Install dependencies
+        run: |
+          uv lock --check
+          uv sync --extra inspect
+      - name: Acceptance Test
+        run: make acceptance-test
+
+  beit-slow:
+    name: BEiT slow file, float64 maxima, state dict, thread 2 before and after
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PYTHONPATH: ${{ github.workspace }}
+      BEFORE: 3670f89d7f50eb52c225aff9a27630a914b26fb7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The thread 2 comparison reads ActivationCache.py at $BEFORE with git show.
+          fetch-depth: 0
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: true
+      - name: Cache the BEiT and DiT checkpoints
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface/hub/models--microsoft--beit-base-patch16-224
+            ~/.cache/huggingface/hub/models--microsoft--dit-base-finetuned-rvlcdip
+          key: ${{ runner.os }}-huggingface-beit-review-v1
+      - name: Install dependencies
+        id: deps
+        run: |
+          uv lock --check
+          uv sync --extra inspect
+      - name: Slow BEiT file (both checkpoints from the Hub)
+        run: >
+          uv run pytest tests/integration/model_bridge/test_beit_adapter.py
+          -v -rs --reruns 2 --reruns-delay 5 --durations=10
+      - name: Float64 maxima, beit-base-patch16-224
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: uv run python ci_scripts/measure64.py microsoft/beit-base-patch16-224
+      - name: Float64 maxima, dit-base-finetuned-rvlcdip
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: uv run python ci_scripts/measure64.py microsoft/dit-base-finetuned-rvlcdip
+      - name: State dict check
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: uv run python ci_scripts/statedict_check.py
+      - name: Thread 2 before (dev's ActivationCache.py)
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          trap 'git checkout -- transformer_lens/ActivationCache.py' EXIT
+          git show "$BEFORE:transformer_lens/ActivationCache.py" > transformer_lens/ActivationCache.py
+          git diff --stat
+          uv run python ci_scripts/before_after.py
+          uv run pytest tests/integration/model_bridge/test_beit_tiny.py -k ApplyLn -q -rf --tb=line \
+            || echo "ApplyLn tests fail on the old ActivationCache.py (recorded, not gating)"
+      - name: Thread 2 after (the branch's ActivationCache.py)
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          git diff --exit-code -- transformer_lens/ActivationCache.py
+          uv run python ci_scripts/before_after.py --expect-fixed
+          uv run pytest tests/integration/model_bridge/test_beit_tiny.py -k ApplyLn -q -rf

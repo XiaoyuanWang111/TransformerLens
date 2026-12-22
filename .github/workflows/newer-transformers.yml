@@ -1,0 +1,52 @@
+# Fork-only: the changed test files on transformers releases newer than the lock.
+# Not part of any pull request. The environment setup is copied from checks.yml.
+name: Newer transformers
+
+on:
+  push:
+    branches:
+      - ci-review-1221
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TRANSFORMERLENS_HF_RETRY: "1"
+  TL_FORCE_EXIT_AFTER_TESTS: "1"
+
+jobs:
+  newer-transformers:
+    name: transformers ${{ matrix.transformers }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        transformers: ["5.25.0", "5.26.0", "5.27.1"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: true
+      - name: Install dependencies
+        run: |
+          uv sync --extra inspect
+          uv pip install "transformers==${{ matrix.transformers }}"
+          uv run --no-sync python -c "import transformers; print(transformers.__version__)"
+      - name: Tests
+        run: >
+          uv run --no-sync pytest
+          -o "addopts=--jaxtyping-packages=transformer_lens,beartype.beartype
+          -W ignore::beartype.roar.BeartypeDecorHintPep585DeprecationWarning"
+          -rs
+          $(git grep -l -i "glmmoedsa\|glm_moe_dsa" -- 'tests/**/test_*.py')
+          tests/unit/model_bridge/supported_architectures/test_falcon_adapter.py
+          tests/unit/model_bridge/test_vllm_ln_final_edits.py
+          tests/unit/model_bridge/test_vllm_overlays.py
