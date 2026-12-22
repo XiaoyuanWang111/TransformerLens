@@ -1,9 +1,9 @@
-# Fork only: the "Full Code Coverage Test" job of checks.yml with a memory probe, four times for each variant:
-#   base  as upstream
-#   mmap  tensors of 1 MB and more get their own mapping, which goes back to the system when they are freed
+# Fork only: the "Full Code Coverage Test" job of checks.yml with the swap file written in full, on AWS machines only.
 # .ci/blackbox.py reports each machine to a check run on this commit, so that a lost runner leaves a trace.
 name: Coverage memory
-on: workflow_dispatch  # push runs runner-stress.yml for now
+on:
+  push:
+    branches: [ci-coverage-memory]
 permissions:
   contents: read
   checks: write
@@ -15,32 +15,38 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [base, mmap]
-        copy: [1, 2, 3, 4]
+        variant: [prewritten]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
     steps:
       - uses: actions/checkout@v4
+      - name: Which cloud
+        run: case $(uname -r) in *aws) echo AWS=1 >> "$GITHUB_ENV" ;; esac
       - name: Add swap space
+        if: env.AWS
         run: |
           sudo swapoff /swapfile 2>/dev/null || true
           sudo rm -f /swapfile
           sudo swapoff /mnt/swapfile 2>/dev/null || true
           sudo rm -f /mnt/swapfile
-          sudo fallocate -l 16G /mnt/swapfile
+          time sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=16384 oflag=direct
           sudo chmod 600 /mnt/swapfile
           sudo mkswap /mnt/swapfile
           sudo swapon /mnt/swapfile
-          nproc && lscpu | grep -i 'model name\|core\|thread' && free -h && df -h / /mnt
+          free -h && df -h / /mnt && swapon --show
       - name: Install uv
+        if: env.AWS
         uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
           activate-environment: true
           enable-cache: true
       - name: Install dependencies
+        if: env.AWS
         run: |
           uv lock --check
           uv sync --extra inspect
       - name: Black box
+        if: env.AWS
         env:
           TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -48,10 +54,11 @@ jobs:
         run: |
           mkdir -p memprobe
           sudo --preserve-env=TOKEN,REPO,SHA setsid nohup /usr/bin/python3 .ci/blackbox.py \
-            "${{ matrix.variant }} ${{ matrix.copy }}" "$PWD/memprobe" ${{ matrix.variant == 'base' && 40 || 120 }} \
+            "${{ matrix.variant }} ${{ matrix.copy }}" "$PWD/memprobe" 40 \
             > memprobe/blackbox.err 2>&1 < /dev/null &
           sleep 5; cat memprobe/blackbox.*
       - name: Test Suite with Coverage Report
+        if: env.AWS
         env:
           OMP_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
@@ -60,9 +67,6 @@ jobs:
           MEMPROBE_DIR: ${{ github.workspace }}/memprobe
         run: |
           mkdir -p memprobe
-          case ${{ matrix.variant }} in
-            mmap) export MALLOC_MMAP_THRESHOLD_=1048576 ;;
-          esac
           (while sleep 20; do
              echo "MEM $(date -u +%T) $(free -m | awk '/^Mem/ {m=$7} /^Swap/ {print "available", m, "swap used", $3}')" \
                "$(ps -eo rss,args --sort=-rss | awk 'NR>1 && NR<5 {printf "%d ", $1/1024}')" \
@@ -73,15 +77,15 @@ jobs:
           trap "kill $sampler $!" EXIT
           make coverage-report-test
       - name: Summary
-        if: always()
+        if: always() && env.AWS
         run: touch memprobe/finished && python3 .ci/summary.py memprobe >> "$GITHUB_STEP_SUMMARY"
       - name: Memory post-mortem
-        if: always()
+        if: always() && env.AWS
         run: |
           sudo dmesg | tail -n 40 || true
           free -h || true
       - name: Upload the measurements
-        if: always()
+        if: always() && env.AWS
         uses: actions/upload-artifact@v7
         with:
           name: memprobe-${{ matrix.variant }}-${{ matrix.copy }}

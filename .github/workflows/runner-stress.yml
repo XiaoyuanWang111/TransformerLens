@@ -1,7 +1,8 @@
-# Fork only: does an AWS runner stop when two processes ask for as much memory as the test suite does?
-# All 13 lost upstream jobs ran on AWS machines, whose image starts with 3 GB of zram swap. Azure machines leave at once.
-#   today   "Add swap space" as checks.yml has it, which leaves the zram swap on
-#   fixed   the same with "swapoff -a" first
+# Fork only: does an AWS runner survive two processes that ask for as much memory as the test suite does, once the
+# swap file is written in full? The root disk there is a copy-on-write snapshot (dm-snapshot). With "fallocate" the
+# first write to every block of the swap file goes through the snapshot's copy path, which allocates memory: under
+# pressure that never returns (5 of 5 AWS machines stopped, runs f3c5adf, 51b3a99 and cb562cf).
+# Azure machines only time the step and leave.
 name: Runner stress
 on:
   push:
@@ -17,25 +18,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [today, fixed]
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        variant: [prewritten]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
     steps:
       - uses: actions/checkout@v4
       - name: Which cloud
-        run: case $(uname -r) in *aws) swapon --show; echo AWS=1 >> "$GITHUB_ENV" ;; esac
-      - name: Add swap space
-        if: env.AWS
         run: |
-          if [ ${{ matrix.variant }} = fixed ]; then sudo swapoff -a; fi
+          uname -r; swapon --show; findmnt -no SOURCE,FSTYPE -T /mnt; lsblk; sudo dmsetup table || true; sudo dmsetup status || true
+          case $(uname -r) in *aws) echo AWS=1 >> "$GITHUB_ENV" ;; esac
+      - name: Add swap space
+        run: |
           sudo swapoff /swapfile 2>/dev/null || true
           sudo rm -f /swapfile
           sudo swapoff /mnt/swapfile 2>/dev/null || true
           sudo rm -f /mnt/swapfile
-          sudo fallocate -l 16G /mnt/swapfile
+          time sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=16384 oflag=direct
           sudo chmod 600 /mnt/swapfile
           sudo mkswap /mnt/swapfile
           sudo swapon /mnt/swapfile
-          free -h && swapon --show
+          free -h && df -h / /mnt && swapon --show && sudo dmsetup status || true
       - name: Black box
         if: env.AWS
         env:
@@ -51,10 +52,14 @@ jobs:
         if: env.AWS
         run: |
           gcc -O2 -o hog .ci/hog.c
-          ./hog 7000 5200 600 $((${{ matrix.copy }} * 2)) &
-          a=$!
-          ./hog 7000 3500 600 $((${{ matrix.copy }} * 2 + 1)) &
-          wait $a $!
+          both() {
+            ./hog 7000 5200 240 $(($1 * 2)) & a=$!
+            ./hog 7000 3500 240 $(($1 * 2 + 1)) &
+            wait $a $!
+          }
+          both ${{ matrix.copy }}; echo "passed with the zram swap"
+          sudo swapoff /dev/zram0
+          both ${{ matrix.copy }}; echo "passed without it"
       - name: Close the black box
         if: always() && env.AWS
         run: touch memprobe/finished
