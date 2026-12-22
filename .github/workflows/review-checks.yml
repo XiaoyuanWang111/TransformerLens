@@ -1,0 +1,222 @@
+# Fork only: checks for review fixes of #2125 and #2148, merged into dev. This file and ci_scripts/ are not part of any
+# pull request. The environment setup is copied from checks.yml.
+name: Review checks
+
+on:
+  push:
+    branches: [ci-review-1222]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TRANSFORMERLENS_HF_RETRY: "1"
+  TL_FORCE_EXIT_AFTER_TESTS: "1"
+
+jobs:
+  lint:
+    name: Format, type and docstring checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Drop ci_scripts/ (not part of the pull request)
+        run: rm -rf ci_scripts
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: true
+      - name: Install dependencies
+        id: deps
+        run: |
+          uv lock --check
+          uv sync
+      - name: Check format
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: make check-format
+      - name: Type check
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: uv run mypy .
+      - name: Docstring test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: make docstring-test
+
+  tests:
+    name: Unit and integration tests (not slow)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add swap space
+        # As in checks.yml's coverage-test job.
+        run: |
+          sudo swapoff /swapfile 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo swapoff /mnt/swapfile 2>/dev/null || true
+          sudo rm -f /mnt/swapfile
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          free -h && df -h / /mnt
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: true
+      - name: Cache Models used with Tests
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface/hub/models--gpt2
+            ~/.cache/huggingface/hub/models--gpt2-xl
+            ~/.cache/huggingface/hub/models--distilgpt2
+            ~/.cache/huggingface/hub/models--EleutherAI--pythia-70m
+            ~/.cache/huggingface/hub/models--EleutherAI--gpt-neo-125M
+            ~/.cache/huggingface/hub/models--google--gemma-2-2b-it
+            ~/.cache/huggingface/hub/models--bigscience--bloom-560m
+            ~/.cache/huggingface/hub/models--Qwen--Qwen2-0.5B
+            ~/.cache/huggingface/hub/models--bert-base-cased
+            ~/.cache/huggingface/hub/models--NeelNanda--Attn_Only*
+            ~/.cache/huggingface/hub/models--roneneldan--TinyStories-1M*
+            ~/.cache/huggingface/hub/models--NeelNanda--SoLU*
+            ~/.cache/huggingface/hub/models--NeelNanda--Attn-Only-2L512W-Shortformer-6B-big-lr
+            ~/.cache/huggingface/hub/models--ArthurConmy--redwood_attn_2l
+            ~/.cache/huggingface/hub/models--stas--tiny-random-llama-2
+            ~/.cache/huggingface/hub/models--microsoft--DialoGPT-medium
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-gpt2
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-Olmo2ForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-MptForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-Gemma2ForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-Gemma3ForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-GraniteForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-OlmoForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-OlmoeForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-DeepseekV3ForCausalLM
+            ~/.cache/huggingface/hub/models--katuni4ka--tiny-random-deepseek-v3
+            ~/.cache/huggingface/hub/models--trl-internal-testing--tiny-MistralForCausalLM-0.2
+            ~/.cache/huggingface/hub/models--trl-internal-testing--tiny-BloomForCausalLM
+            ~/.cache/huggingface/hub/models--trl-internal-testing--tiny-Qwen2ForCausalLM-2.5
+          key: ${{ runner.os }}-huggingface-models-v6
+          restore-keys: |
+            ${{ runner.os }}-huggingface-models-v5
+            ${{ runner.os }}-huggingface-models-v4
+            ${{ runner.os }}-huggingface-models-v2
+            ${{ runner.os }}-huggingface-models-v1
+            ${{ runner.os }}-huggingface-models
+      - name: Install dependencies
+        run: |
+          uv lock --check
+          uv sync --extra inspect
+      - name: Unit and integration tests
+        # make coverage-report-test's command, without tests/acceptance (its own job here).
+        run: >
+          uv run pytest
+          -o "addopts=--jaxtyping-packages=transformer_lens,beartype.beartype
+          -W ignore::beartype.roar.BeartypeDecorHintPep585DeprecationWarning"
+          --cov=transformer_lens/ --cov-report=html --cov-branch
+          -n auto --dist loadscope -m "not slow" tests/integration tests/unit
+          --reruns 2 --reruns-delay 5
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+      - name: Memory post-mortem
+        if: failure()
+        run: |
+          sudo dmesg | tail -n 80 || true
+          free -h || true
+          swapon --show || true
+          df -h / /mnt || true
+
+  affected:
+    name: Files that use the final norm's scale, with type checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: true
+      - run: uv sync --extra inspect
+      - name: Tests
+        run: >
+          uv run pytest -o "addopts=--jaxtyping-packages=transformer_lens,beartype.beartype
+          -W ignore::beartype.roar.BeartypeDecorHintPep585DeprecationWarning"
+          -rs -m "not slow" --reruns 2 --reruns-delay 5
+          $(git grep -l "apply_ln\|logit_attrs\|stack_neuron_results\|decompose_resid" -- 'tests/**/test_*.py' | grep -v acceptance)
+          $(git grep -l -i "glmmoedsa\|glm_moe_dsa" -- 'tests/**/test_*.py')
+
+  beit:
+    name: 'Pooled stacks: before, after, defects'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: {PYTHONPATH: "${{ github.workspace }}"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: true
+      - run: uv sync --extra inspect
+      - name: Before (394ad0b)
+        run: |
+          trap 'git checkout HEAD -- transformer_lens/ActivationCache.py' EXIT
+          git checkout 394ad0bfc2 -- transformer_lens/ActivationCache.py
+          uv run python ci_scripts/repro.py beit
+      - name: After
+        run: uv run python ci_scripts/repro.py beit --expect-fixed
+      - name: Defects
+        run: uv run python ci_scripts/mutate.py beit
+
+  newer-transformers:
+    name: transformers ${{ matrix.transformers }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env: {PYTHONPATH: "${{ github.workspace }}"}
+    strategy:
+      fail-fast: false
+      matrix:
+        transformers: ["5.25.0", "5.26.0", "5.27.1"]
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: true
+      - name: Install dependencies
+        run: |
+          uv sync --extra inspect
+          uv pip install "transformers==${{ matrix.transformers }}"
+          uv run --no-sync python -c "import transformers; print(transformers.__version__)"
+      - name: Tests
+        run: >
+          uv run --no-sync pytest -o "addopts=--jaxtyping-packages=transformer_lens,beartype.beartype
+          -W ignore::beartype.roar.BeartypeDecorHintPep585DeprecationWarning"
+          -rs $(git grep -l -i "glmmoedsa\|glm_moe_dsa" -- 'tests/**/test_*.py')
+          tests/integration/model_bridge/test_beit_tiny.py
+      - name: Before (c756839)
+        if: matrix.transformers != '5.25.0'
+        run: |
+          F=transformer_lens/model_bridge/generalized_components/glm_moe_dsa_attention.py
+          trap "git checkout HEAD -- $F" EXIT
+          git checkout c756839f32 -- $F
+          uv run --no-sync python ci_scripts/repro.py glm
+      - name: After and defects
+        if: matrix.transformers != '5.25.0'
+        run: |
+          uv run --no-sync python ci_scripts/repro.py glm --expect-fixed
+          uv run --no-sync python ci_scripts/mutate.py glm
