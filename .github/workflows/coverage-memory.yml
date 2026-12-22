@@ -1,13 +1,14 @@
-# Fork only: the "Full Code Coverage Test" job of checks.yml with a memory probe, twice for each variant:
+# Fork only: the "Full Code Coverage Test" job of checks.yml with a memory probe, four times for each variant:
 #   base  as upstream
 #   mmap  tensors of 1 MB and more get their own mapping, which goes back to the system when they are freed
-#   trim  glibc gives its free memory back whenever the suite collects garbage
+# .ci/blackbox.py reports each machine to a check run on this commit, so that a lost runner leaves a trace.
 name: Coverage memory
 on:
   push:
     branches: [ci-coverage-memory]
 permissions:
   contents: read
+  checks: write
 jobs:
   coverage-memory:
     name: Coverage memory ${{ matrix.variant }} ${{ matrix.copy }}
@@ -16,8 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [base, mmap, trim]
-        copy: [1, 2]
+        variant: [base, mmap]
+        copy: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - name: Add swap space
@@ -41,6 +42,17 @@ jobs:
         run: |
           uv lock --check
           uv sync --extra inspect
+      - name: Black box
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          mkdir -p memprobe
+          sudo --preserve-env=TOKEN,REPO,SHA setsid nohup /usr/bin/python3 .ci/blackbox.py \
+            "${{ matrix.variant }} ${{ matrix.copy }}" "$PWD/memprobe" ${{ matrix.variant == 'base' && 40 || 120 }} \
+            > memprobe/blackbox.err 2>&1 < /dev/null &
+          sleep 5; cat memprobe/blackbox.*
       - name: Test Suite with Coverage Report
         env:
           OMP_NUM_THREADS: "1"
@@ -52,18 +64,19 @@ jobs:
           mkdir -p memprobe
           case ${{ matrix.variant }} in
             mmap) export MALLOC_MMAP_THRESHOLD_=1048576 ;;
-            trim) git apply .ci/trim.patch ;;
           esac
           (while sleep 20; do
              echo "MEM $(date -u +%T) $(free -m | awk '/^Mem/ {m=$7} /^Swap/ {print "available", m, "swap used", $3}')" \
                "$(ps -eo rss,args --sort=-rss | awk 'NR>1 && NR<5 {printf "%d ", $1/1024}')" \
                "$(awk '/^full/ {print $2, $3}' /proc/pressure/memory 2>/dev/null)" | tee -a memprobe/system.log
            done) &
-          trap "kill $!" EXIT
+          sampler=$!
+          tail -n0 -F memprobe/blackbox.log | grep --line-buffered -v '^[^|]* psi 0.00/0.00 ' &
+          trap "kill $sampler $!" EXIT
           make coverage-report-test
       - name: Summary
         if: always()
-        run: python3 .ci/summary.py memprobe >> "$GITHUB_STEP_SUMMARY"
+        run: touch memprobe/finished && python3 .ci/summary.py memprobe >> "$GITHUB_STEP_SUMMARY"
       - name: Memory post-mortem
         if: always()
         run: |
