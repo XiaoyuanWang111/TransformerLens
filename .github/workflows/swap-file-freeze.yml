@@ -1,5 +1,6 @@
 # Two processes use 1.4 times the machine's memory while a 16 GB swap file is on.
 # "fallocate" only reserves the blocks of the swap file; "dd" writes each of them once.
+# Few jobs get an AWS-hosted runner, so most jobs on Azure stop after the first step.
 name: Swap file freeze
 on:
   workflow_dispatch:
@@ -14,20 +15,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [ubuntu-26.04, ubuntu-24.04, ubuntu-22.04]
+        image: [ubuntu-26.04, ubuntu-24.04]
         swapfile: [fallocate, dd]
-        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
     steps:
       - name: Machine
         run: |
           case $(uname -r) in *-aws) echo CLOUD=AWS ;; *) echo CLOUD=Azure ;; esac >> "$GITHUB_ENV"
-          (uname -r; findmnt -T /mnt; swapon --show; lsblk; sudo dmsetup table) 2>&1 | tee machine.txt
+          (echo "$ImageOS $ImageVersion"; uname -r; findmnt -T /mnt; swapon --show; lsblk; sudo dmsetup table) 2>&1 | tee machine.txt
       # Uploaded before the load, so that the run also shows where the jobs ran that lose their runner.
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.CLOUD }} ${{ matrix.image }} ${{ matrix.swapfile }} ${{ matrix.copy }}
           path: machine.txt
       - name: Swap file
+        if: env.CLOUD == 'AWS' || matrix.copy <= 2
         run: |
           case ${{ matrix.swapfile }} in
             fallocate) sudo fallocate -l 16G /mnt/swap.img ;;
@@ -38,6 +40,7 @@ jobs:
           sudo swapon /mnt/swap.img
           swapon --show
       - name: Four minutes of memory load
+        if: env.CLOUD == 'AWS' || matrix.copy <= 2
         run: |
           cat > load.py <<'PY'
           import os, time
